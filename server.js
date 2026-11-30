@@ -3,6 +3,7 @@ import { log, tracedFetch, traceRequest } from './tracing.js'
 import cors from 'cors'
 import bodyParser from 'body-parser'
 import JSZip from 'jszip'
+import { AbortError, FetchError } from 'node-fetch'
 import fs from 'fs/promises'
 import { randomBytes, generateKeyPairSync } from 'crypto'
 import { fileURLToPath } from 'url'
@@ -363,6 +364,12 @@ app.post('/batch-download', async (req, res) => {
             return res.status(400).send('Invalid or empty repository list')
         }
 
+        if(requestedRepositories.some(repository => !repository
+                || typeof repository.repo !== "string" || repository.repo.trim() === ""
+                || typeof repository.branch !== "string" || repository.branch.trim() === "")) {
+            return res.status(400).send('Each repository must include a name and branch')
+        }
+
         const stackConfiguration = createStackConfiguration(requestedRepositories, CICD)
         const zip = new JSZip()
         const envTemplates = []
@@ -378,12 +385,23 @@ app.post('/batch-download', async (req, res) => {
             try {
                 const response = await tracedFetch(url)
                 if (!response.ok) {
-                    log('ERROR', `Failed to fetch ${repo}: ${response.statusText}`)
-                    continue
+                    log('ERROR', `Failed to fetch ${repo}: ${response.status} ${response.statusText}`)
+
+                    const retryAfter = response.headers.get('retry-after')
+                    if(retryAfter)
+                        res.set('Retry-After', retryAfter)
+
+                    return res.status(response.status).send(`Failed to download repository: ${repo}`)
                 }
 
                 const blob = await response.arrayBuffer()
-                const repoZip = await JSZip.loadAsync(blob)
+                let repoZip
+                try {
+                    repoZip = await JSZip.loadAsync(blob)
+                } catch(error) {
+                    log('ERROR', `Invalid archive for ${repo}: ${error.message}`, error)
+                    return res.status(502).send(`Invalid repository archive: ${repo}`)
+                }
 
                 for (let fileName in repoZip.files) {
                     const file = repoZip.files[fileName]
@@ -394,7 +412,13 @@ app.post('/batch-download', async (req, res) => {
                     if(file.dir)
                         continue
 
-                    const repositoryFileContent = await readRepositoryFile(fileName, file)
+                    let repositoryFileContent
+                    try {
+                        repositoryFileContent = await readRepositoryFile(fileName, file)
+                    } catch(error) {
+                        log('ERROR', `Error reading file ${fileName}: ${error.message}`, error)
+                        return res.status(502).send(`Failed to read repository archive: ${repo}`)
+                    }
 
                     if(Buffer.isBuffer(repositoryFileContent)) {
                         zip.file(fileName, repositoryFileContent)
@@ -440,11 +464,17 @@ app.post('/batch-download', async (req, res) => {
                                 envTemplates.push({ repo, fileName, fileContent })
                         } catch (error) {
                             log('ERROR', `Error processing file ${fileName}: ${error.message}`, error)
+                            return res.status(500).send('Failed to process repository files')
                         }
                     }
                 }
             } catch (error) {
                 log('ERROR', `Error fetching ${repo}: ${error.message}`, error)
+
+                if(error instanceof FetchError || error instanceof AbortError)
+                    return res.status(503).send(`Repository download unavailable: ${repo}`)
+
+                throw error
             }
         }
 
